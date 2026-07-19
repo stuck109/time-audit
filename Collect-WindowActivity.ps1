@@ -1,25 +1,36 @@
 # Collect-WindowActivity.ps1
 # Passive window activity logger — replaces Watch-WindowActivity.ps1
 # Runs headless at logon via VBS launcher (30s delay)
-# Logs foreground window changes to monthly CSV on Google Drive
+# Logs foreground window changes to monthly CSV on local disk (GMFC-36)
 # Two machines: GMFC (G:\My Drive\) and DESKTOP-A3FQ9A0 (D:\GMFCdata\Drive\)
 
-# --- Resolve Drive root via .lnk shortcut ---
-$sh = New-Object -ComObject WScript.Shell
-$lnkPath = "G:\My Drive.lnk"
-if (Test-Path $lnkPath) {
-    $DriveRoot = $sh.CreateShortcut($lnkPath).TargetPath
-} else {
-    $DriveRoot = "G:\My Drive"
-}
-
-$BasePath       = Join-Path $DriveRoot 'AgentWorkspace\time_audit\logs'
+# --- Log destination (GMFC-36) ---
+# The collector appends to LOCAL disk, never into the Google Drive tree. Drive's sync
+# daemon takes handles on files it is uploading; an append that lands during one fails,
+# and Write-Entry's single retry was not enough to survive it -- 137 rows confirmed
+# dropped between 06-10 and 07-18, silently. C:\GMFC\logs\ has no second writer, so the
+# append cannot fail for that reason at all.
+#
+# Publishing to Drive is the watchdog's job (Watch-ActivityHeartbeat.ps1, every 15 min).
+# It copies whole files, and the local copy stays authoritative: a locked destination
+# means the copy is retried next cycle against a file that never stopped accumulating.
+# That is why no spill buffer is needed -- the local CSV IS the buffer.
+$LocalLogDir    = 'C:\GMFC\logs'
 $HeartbeatDir   = 'C:\GMFC\state'
 $HeartbeatFile  = Join-Path $HeartbeatDir 'collector-heartbeat.txt'
-$ErrorLogFile   = Join-Path $BasePath 'collector-error.log'
+$ErrorLogFile   = Join-Path $LocalLogDir 'collector-error.log'
 $IdleThresholdSec = 120
 
+# --- Ensure local log directory exists (before anything can need Write-ErrorLog) ---
+if (-not (Test-Path $LocalLogDir)) {
+    $null = New-Item -ItemType Directory -Path $LocalLogDir -Force -ErrorAction SilentlyContinue
+}
+
 # --- Helper: log errors ---
+# Also local (GMFC-36). This log used to live in the Drive tree, which made it subject to
+# the very contention it was recording -- failures during a lock could fail to record
+# themselves. It was also written by BOTH machines under one shared name, i.e. the same
+# create-create fork condition GMFC-34 fixed for the CSVs, on a file nobody was watching.
 function Write-ErrorLog {
     param([string]$Message)
     try {
@@ -28,17 +39,8 @@ function Write-ErrorLog {
     } catch { }
 }
 
-# --- Wait for Google Drive path (poll 5s, max 120s) ---
-$waited = 0
-while (-not (Test-Path $BasePath) -and $waited -lt 120) {
-    Start-Sleep -Seconds 5
-    $waited += 5
-}
-if (-not (Test-Path $BasePath)) {
-    try { $null = New-Item -ItemType Directory -Path $BasePath -Force -ErrorAction Stop } catch { }
-}
-if (-not (Test-Path $BasePath)) {
-    Write-ErrorLog "FATAL: Drive path not available after 120s wait: $BasePath"
+if (-not (Test-Path $LocalLogDir)) {
+    # Nowhere to log to, including the error log itself. Nothing useful left to do.
     exit 1
 }
 
@@ -203,7 +205,8 @@ function Write-Entry {
     # never has two divergent versions of one logical file to reconcile. Without the machine
     # component, both machines create the month's file independently at rollover -- a
     # create-create conflict Drive cannot merge, leaving the loser stranded as "... (1).csv".
-    $csvFile = Join-Path $BasePath ("activity_" + (Get-Date -Format "yyyy-MM") + "_" + $env:COMPUTERNAME + ".csv")
+    # Local, not Drive (GMFC-36) -- see the $LocalLogDir note at the top of this file.
+    $csvFile = Join-Path $LocalLogDir ("activity_" + (Get-Date -Format "yyyy-MM") + "_" + $env:COMPUTERNAME + ".csv")
 
     # Create CSV with header if it doesn't exist
     if (-not (Test-Path $csvFile)) {
@@ -215,7 +218,12 @@ function Write-Entry {
         }
     }
 
-    # Write row with single retry
+    # Write row with single retry.
+    # Retained as a guard against transient local interference (antivirus scan, backup
+    # agent), which is rare. Post-GMFC-36 there is no sync daemon competing for this
+    # handle, so a failure here means a genuine local disk problem and is tagged
+    # distinctly -- the acceptance criterion counts sync-lock failures, and those must
+    # not be confusable with these.
     try {
         Add-Content -Path $csvFile -Value $row -Encoding UTF8 -ErrorAction Stop
     } catch {
@@ -223,7 +231,7 @@ function Write-Entry {
         try {
             Add-Content -Path $csvFile -Value $row -Encoding UTF8 -ErrorAction Stop
         } catch {
-            Write-ErrorLog "CSV write failed after retry: $_"
+            Write-ErrorLog "LOCAL CSV write failed after retry: $_"
         }
     }
 }

@@ -67,6 +67,77 @@
         $lines = Get-Content $WatchdogLog -Tail 1000
         $lines | Set-Content $WatchdogLog -Encoding UTF8
     }
+
+    # --- 5. Publish local logs to Drive (GMFC-36) ---
+    # The collector now appends to C:\GMFC\logs\ so that Drive's sync daemon can never
+    # take a handle on its append target. Getting the data into Drive is this step's job.
+    #
+    # Wrapped in its own try/catch on purpose: keeping the collector alive is this
+    # script's primary duty, and a sync problem must never be able to disturb it.
+    # Deliberately last for the same reason.
+    #
+    # Whole-file overwrite is safe because GMFC-34 guarantees exactly one writer per
+    # filename, so there is never a merge to get wrong. A failed copy is not data loss --
+    # the local file remains authoritative and the next cycle retries against it.
+    try {
+        $LocalLogDir = 'C:\GMFC\logs'
+
+        $shell = New-Object -ComObject WScript.Shell
+        $lnkPath = 'G:\My Drive.lnk'
+        if (Test-Path $lnkPath) {
+            $DriveRoot = $shell.CreateShortcut($lnkPath).TargetPath
+        } else {
+            $DriveRoot = 'G:\My Drive'
+        }
+        $DriveLogDir = Join-Path $DriveRoot 'AgentWorkspace\time_audit\logs'
+
+        if ((Test-Path $LocalLogDir) -and (Test-Path $DriveLogDir)) {
+            foreach ($file in Get-ChildItem -Path $LocalLogDir -File) {
+
+                # The error log needs a machine suffix the CSVs already carry, or the two
+                # machines land it under one name and re-create the GMFC-34 fork here.
+                if ($file.Name -eq 'collector-error.log') {
+                    $destName = "collector-error_$env:COMPUTERNAME.log"
+                } else {
+                    $destName = $file.Name
+                }
+                $dest = Join-Path $DriveLogDir $destName
+
+                # Skip files already published unchanged, so a closed-out month is not
+                # re-uploaded every 15 minutes for the rest of time.
+                $needsCopy = $true
+                if (Test-Path $dest) {
+                    $d = Get-Item $dest
+                    if ($d.Length -eq $file.Length -and $d.LastWriteTimeUtc -ge $file.LastWriteTimeUtc) {
+                        $needsCopy = $false
+                    }
+                }
+                if (-not $needsCopy) { continue }
+
+                # Stage then move, so a reader on the Drive side never observes a
+                # half-written file. The collector may be appending mid-copy; a torn
+                # trailing line is possible in the staged copy but is corrected by the
+                # next cycle, and never touches the authoritative local file.
+                $tmp = "$dest.tmp"
+                try {
+                    Copy-Item -LiteralPath $file.FullName -Destination $tmp -Force -ErrorAction Stop
+                    Move-Item -LiteralPath $tmp -Destination $dest -Force -ErrorAction Stop
+                } catch {
+                    Add-Content -Path $WatchdogLog -Encoding UTF8 `
+                        -Value "[$timestamp] SYNC DEFERRED $($file.Name): $($_.Exception.Message)"
+                    if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+                }
+            }
+        }
+        else {
+            Add-Content -Path $WatchdogLog -Encoding UTF8 `
+                -Value "[$timestamp] SYNC SKIPPED - path unavailable (local=$(Test-Path $LocalLogDir) drive=$(Test-Path $DriveLogDir))"
+        }
+    }
+    catch {
+        Add-Content -Path $WatchdogLog -Encoding UTF8 `
+            -Value "[$timestamp] SYNC ERROR - $($_.Exception.Message)"
+    }
 }
 catch {
     $ts = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')
