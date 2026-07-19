@@ -199,7 +199,11 @@ function Write-Entry {
         $cleanTitle,
         $Duration
 
-    $csvFile = Join-Path $BasePath ("activity_" + (Get-Date -Format "yyyy-MM") + ".csv")
+    # Per-machine filename (GMFC-34): each machine owns a distinct append target, so Drive
+    # never has two divergent versions of one logical file to reconcile. Without the machine
+    # component, both machines create the month's file independently at rollover -- a
+    # create-create conflict Drive cannot merge, leaving the loser stranded as "... (1).csv".
+    $csvFile = Join-Path $BasePath ("activity_" + (Get-Date -Format "yyyy-MM") + "_" + $env:COMPUTERNAME + ".csv")
 
     # Create CSV with header if it doesn't exist
     if (-not (Test-Path $csvFile)) {
