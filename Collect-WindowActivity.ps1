@@ -53,6 +53,8 @@ public class WinAPI {
     [DllImport("user32.dll")]
     public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder name, int count);
+    [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [StructLayout(LayoutKind.Sequential)]
     public struct LASTINPUTINFO {
@@ -75,13 +77,16 @@ function Initialize-ShellCOM {
     }
 }
 
-# --- Explorer path resolution (preserved verbatim) ---
+# --- Explorer path resolution ---
 function Get-ExplorerPath {
+    param([IntPtr]$Hwnd)
     try {
-        $hwnd = [WinAPI]::GetForegroundWindow()
         foreach ($window in $global:State.Shell.Windows()) {
             try {
-                if ($window.HWND -eq [int]$hwnd) {
+                # HWND arrives from COM as Int64. The old [int] cast would throw
+                # OverflowException on a handle above 2^31; the outer catch swallowed
+                # it as a COM failure and triggered a spurious re-init.
+                if ([int64]$window.HWND -eq [int64]$Hwnd) {
                     $loc = $window.LocationURL
                     if ($loc) {
                         return [Uri]::UnescapeDataString($loc) -replace '^file:///', '' -replace '/', '\'
@@ -94,6 +99,40 @@ function Get-ExplorerPath {
         Initialize-ShellCOM
     }
     return $null
+}
+
+# --- Explorer window classification ---
+# explorer.exe owns far more than folder windows: the taskbar (Shell_TrayWnd),
+# the desktop (Progman/WorkerW), and assorted shell UI. Only folder windows
+# (CabinetWClass/ExploreWClass) ever appear in Shell.Windows(), so a $null path
+# for the others is the CORRECT answer, not a lookup failure. The old code
+# labelled both cases "(desktop/unknown)", which hid a small genuine resolution
+# bug inside a large benign one -- 227 of 508 July rows, 84% of them a single
+# 10s poll tick (taskbar clicks and Alt-Tab transits).
+# Branching on window class keeps the two distinguishable.
+function Get-ExplorerLabel {
+    param([IntPtr]$Hwnd)
+
+    $cn = New-Object System.Text.StringBuilder 256
+    [WinAPI]::GetClassName($Hwnd, $cn, 256) | Out-Null
+    $class = $cn.ToString()
+
+    switch -Regex ($class) {
+        '^(CabinetWClass|ExploreWClass)$' {
+            $path = Get-ExplorerPath -Hwnd $Hwnd
+            if (-not $path) {
+                # Shell.Windows() can lag a folder window that was just opened.
+                # Re-init and retry once before conceding a genuine miss.
+                Initialize-ShellCOM
+                $path = Get-ExplorerPath -Hwnd $Hwnd
+            }
+            if ($path) { return "Explorer: $path" }
+            return "Explorer: (unresolved)"
+        }
+        '^(Progman|WorkerW)$'                      { return "Explorer: (desktop)" }
+        '^(Shell_TrayWnd|Shell_SecondaryTrayWnd)$' { return "Explorer: (taskbar)" }
+        default                                    { return "Explorer: (shell: $class)" }
+    }
 }
 
 # --- COM document path resolution ---
@@ -120,8 +159,7 @@ function Get-ActiveWindow {
     }
 
     if ($procName -in @("explorer", "Explorer")) {
-        $folderPath = Get-ExplorerPath
-        $title = if ($folderPath) { "Explorer: $folderPath" } else { "Explorer: (desktop/unknown)" }
+        $title = Get-ExplorerLabel -Hwnd $hwnd
     } elseif ($procName -eq "EXCEL") {
         $path = Get-ComDocumentPath 'Excel.Application' { param($a) $a.ActiveWorkbook.FullName }
         $title = if ($path) { "Excel: $path" } else {
