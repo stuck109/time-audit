@@ -103,16 +103,28 @@
                 }
                 $dest = Join-Path $DriveLogDir $destName
 
-                # Skip files already published unchanged, so a closed-out month is not
-                # re-uploaded every 15 minutes for the rest of time.
-                $needsCopy = $true
+                # Refuse to shrink a published file. These logs are append-only, so a local
+                # file smaller than what is already on Drive never means "publish this" --
+                # it means the local side is incomplete, and copying would destroy rows.
+                #
+                # The case this exists for is bootstrapping a machine: a collector starting
+                # against an empty C:\GMFC\logs\ creates a fresh one-row file, and without
+                # this guard the next sync would overwrite that machine's existing Drive
+                # history with it. Seeding the local file first is the correct procedure,
+                # but procedure is not a safeguard.
                 if (Test-Path $dest) {
                     $d = Get-Item $dest
+                    if ($file.Length -lt $d.Length) {
+                        Add-Content -Path $WatchdogLog -Encoding UTF8 `
+                            -Value "[$timestamp] SYNC BLOCKED $($file.Name): local $($file.Length)b < published $($d.Length)b - refusing to overwrite"
+                        continue
+                    }
+                    # Skip files already published unchanged, so a closed-out month is not
+                    # re-uploaded every 15 minutes for the rest of time.
                     if ($d.Length -eq $file.Length -and $d.LastWriteTimeUtc -ge $file.LastWriteTimeUtc) {
-                        $needsCopy = $false
+                        continue
                     }
                 }
-                if (-not $needsCopy) { continue }
 
                 # Stage then move, so a reader on the Drive side never observes a
                 # half-written file. The collector may be appending mid-copy; a torn

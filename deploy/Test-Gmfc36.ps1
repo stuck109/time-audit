@@ -103,6 +103,28 @@ try {
 Invoke-Expression $block
 "  lands after unlock    : $((Import-Csv $destFile).Count -eq 4)"
 "  no .tmp left behind   : $((Get-ChildItem $drive -Filter '*.tmp').Count -eq 0)"
+
+# ---------- Part 6: shrink guard (bootstrap protection) ----------
+""
+"PART 6 - local file smaller than published (new-machine bootstrap)"
+$driveRows = (Import-Csv $destFile).Count
+# Simulate a collector starting against an empty local dir: fresh header-only file.
+$Header = 'Timestamp,Date,Time,DayOfWeek,MachineName,ProcessName,WindowTitle,DurationSeconds'
+Set-Content -Path $csv -Value $Header -Encoding UTF8
+"  local reset to header only : $((Get-Item $csv).Length)b vs published $((Get-Item $destFile).Length)b"
+Invoke-Expression $block
+"  published file intact      : $((Import-Csv $destFile).Count -eq $driveRows)  (expect True - $driveRows rows)"
+"  blocked and logged         : $((Get-Content $WatchdogLog | Select-String 'SYNC BLOCKED').Count -gt 0)"
+"  no .tmp left behind        : $((Get-ChildItem $drive -Filter '*.tmp').Count -eq 0)"
+
+# ---------- Part 7: recovery after correct seeding ----------
+""
+"PART 7 - seed local from published, then resume"
+Copy-Item -LiteralPath $destFile -Destination $csv -Force
+Write-Entry -Timestamp ([datetime]'2026-07-19 15:00:00') -Application 'brave' -Title 'Post-seed row' -Duration 10
+Invoke-Expression $block
+"  publishes again            : $((Import-Csv $destFile).Count -eq $driveRows + 1)  (expect True)"
+
 ""
 "--- watchdog test log ---"
 Get-Content $WatchdogLog
